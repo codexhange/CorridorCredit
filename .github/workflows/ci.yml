@@ -19,7 +19,7 @@ jobs:
   supply-chain-audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Block compromised packages
         run: |
           echo "Scanning lockfiles for known malicious packages..."
@@ -39,7 +39,7 @@ jobs:
   staging-compose-resolution:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install envsubst
         run: sudo apt-get update && sudo apt-get install -y gettext-base
       - name: Assert PII KMS settings survive compose resolution
@@ -81,7 +81,7 @@ jobs:
     needs: supply-chain-audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Use Node.js 22
         uses: actions/setup-node@v4
         with:
@@ -99,7 +99,7 @@ jobs:
     needs: [supply-chain-audit, money-policy]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Use Node.js 22
         uses: actions/setup-node@v4
         with:
@@ -168,7 +168,7 @@ jobs:
     outputs:
       migrations: ${{ steps.filter.outputs.migrations }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dorny/paths-filter@v3
         id: filter
         with:
@@ -196,7 +196,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Use Node.js 22
         uses: actions/setup-node@v4
         with:
@@ -258,7 +258,7 @@ jobs:
     needs: [supply-chain-audit, money-policy]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Use Node.js 22
         uses: actions/setup-node@v4
         with:
@@ -291,7 +291,7 @@ jobs:
     needs: supply-chain-audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Use Node.js 22
         uses: actions/setup-node@v4
         with:
@@ -316,7 +316,7 @@ jobs:
     outputs:
       frontend: ${{ steps.filter.outputs.frontend }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dorny/paths-filter@v3
         id: filter
         with:
@@ -329,7 +329,7 @@ jobs:
     runs-on: ubuntu-latest
     if: github.event_name == 'push' || needs.frontend-paths.outputs.frontend == 'true'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Use Node.js 22
         uses: actions/setup-node@v4
         with:
@@ -349,7 +349,7 @@ jobs:
   env-docs-check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Use Node.js 22
         uses: actions/setup-node@v4
         with:
@@ -362,7 +362,7 @@ jobs:
   error-code-mapping-check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Use Node.js 22
         uses: actions/setup-node@v4
         with:
@@ -375,7 +375,7 @@ jobs:
   contract-doc-sync-check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Use Node.js 22
         uses: actions/setup-node@v4
         with:
@@ -389,7 +389,7 @@ jobs:
     needs: money-policy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -408,7 +408,7 @@ jobs:
     needs: money-policy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -432,7 +432,7 @@ jobs:
     needs: money-policy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -450,7 +450,7 @@ jobs:
     needs: [supply-chain-audit, money-policy]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Use Node.js 22
         uses: actions/setup-node@v4
         with:
