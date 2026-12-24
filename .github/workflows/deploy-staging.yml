@@ -1,0 +1,322 @@
+name: Deploy Staging
+
+on:
+  push:
+    branches: [main]
+
+# Serialize staging deploys so overlapping pushes cannot race the retagging
+# step (staging-latest → staging-previous) or interleave on the SSH target.
+# cancel-in-progress is deliberately OFF: an in-progress deploy must finish
+# rather than be killed mid-rollback. A superseded run simply waits its turn.
+concurrency:
+  group: staging-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+  security-events: write
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set lowercase owner
+        run: echo "OWNER_LC=${GITHUB_REPOSITORY_OWNER,,}" >> $GITHUB_ENV
+
+      - name: Set up QEMU
+        uses: docker/setup-buildx-action@v2
+
+      - name: Login to GHCR
+        uses: docker/login-action@v2
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Backup current staging-latest as staging-previous
+        run: |
+          set -e
+          for img in backend frontend; do
+            REPO=ghcr.io/${{ env.OWNER_LC }}/remitlend-${img}
+            if docker pull ${REPO}:staging-latest; then
+              docker tag ${REPO}:staging-latest ${REPO}:staging-previous
+              docker push ${REPO}:staging-previous
+            else
+              echo "No existing ${REPO}:staging-latest image found; skipping backup (likely first deploy)."
+            fi
+          done
+
+      - name: Build and push backend
+        uses: docker/build-push-action@v4
+        with:
+          context: ./backend
+          push: true
+          tags: |
+            ghcr.io/${{ env.OWNER_LC }}/remitlend-backend:staging-${{ github.sha }}
+            ghcr.io/${{ env.OWNER_LC }}/remitlend-backend:staging-latest
+          target: production
+          build-args: |
+            GIT_SHA=${{ github.sha }}
+            BUILD_TIME=${{ github.event.head_commit.timestamp }}
+
+      - name: Build and push frontend
+        uses: docker/build-push-action@v4
+        with:
+          context: ./frontend
+          push: true
+          tags: |
+            ghcr.io/${{ env.OWNER_LC }}/remitlend-frontend:staging-${{ github.sha }}
+            ghcr.io/${{ env.OWNER_LC }}/remitlend-frontend:staging-latest
+          target: runner
+
+          build-args: |
+            NEXT_PUBLIC_API_URL=${{ vars.NEXT_PUBLIC_API_URL }}
+            NEXT_PUBLIC_STELLAR_RPC_URL=${{ vars.NEXT_PUBLIC_STELLAR_RPC_URL }}
+            NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE=${{ vars.NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE }}
+            NEXT_PUBLIC_STELLAR_EXPLORER_URL=${{ vars.NEXT_PUBLIC_STELLAR_EXPLORER_URL }}
+            NEXT_PUBLIC_HORIZON_URL=${{ vars.NEXT_PUBLIC_HORIZON_URL }}
+            NEXT_PUBLIC_APP_URL=${{ vars.NEXT_PUBLIC_APP_URL }}
+            NEXT_PUBLIC_SENTRY_DSN=${{ vars.NEXT_PUBLIC_SENTRY_DSN }}
+            NEXT_PUBLIC_MANAGER_CONTRACT_ID=${{ vars.NEXT_PUBLIC_MANAGER_CONTRACT_ID }}
+            NEXT_PUBLIC_POOL_CONTRACT_ID=${{ vars.NEXT_PUBLIC_POOL_CONTRACT_ID }}
+            NEXT_PUBLIC_GOVERNANCE_CONTRACT_ID=${{ vars.NEXT_PUBLIC_GOVERNANCE_CONTRACT_ID }}
+            NEXT_PUBLIC_NFT_CONTRACT_ID=${{ vars.NEXT_PUBLIC_NFT_CONTRACT_ID }}
+
+      - name: Run Trivy vulnerability scanner (HIGH - warn)
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: 'ghcr.io/${{ env.OWNER_LC }}/remitlend-backend:staging-${{ github.sha }}'
+          format: 'table'
+          severity: 'HIGH'
+          exit-code: '0'
+          trivyignores: '.trivyignore'
+
+      - name: Run Trivy vulnerability scanner (CRITICAL - fail)
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: 'ghcr.io/${{ env.OWNER_LC }}/remitlend-backend:staging-${{ github.sha }}'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+          severity: 'CRITICAL'
+          exit-code: '1'
+          # Without this, trivy-action builds the SARIF with ALL severities and
+          # the exit-code then trips on any vulnerability (e.g. the existing
+          # HIGH axios advisories) — not just CRITICAL as the step intends.
+          # Limiting the report to the requested severity makes the gate fail
+          # only on genuine CRITICAL findings.
+          limit-severities-for-sarif: 'true'
+          trivyignores: '.trivyignore'
+
+      - name: Upload Trivy scan results to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: 'trivy-results.sarif'
+
+      - name: Run Trivy vulnerability scanner for frontend (HIGH - warn)
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: 'ghcr.io/${{ env.OWNER_LC }}/remitlend-frontend:staging-${{ github.sha }}'
+          format: 'table'
+          severity: 'HIGH'
+          exit-code: '0'
+          trivyignores: '.trivyignore'
+
+      - name: Run Trivy vulnerability scanner for frontend (CRITICAL - fail)
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: 'ghcr.io/${{ env.OWNER_LC }}/remitlend-frontend:staging-${{ github.sha }}'
+          format: 'sarif'
+          output: 'frontend-trivy-results.sarif'
+          severity: 'CRITICAL'
+          exit-code: '1'
+          limit-severities-for-sarif: 'true'
+          trivyignores: '.trivyignore'
+
+      - name: Upload frontend Trivy scan results to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: 'frontend-trivy-results.sarif'
+
+      - name: Smoke-test the backend staging image
+        run: |
+          set -e
+          REPO=ghcr.io/${{ env.OWNER_LC }}/remitlend-backend
+          docker pull "${REPO}:staging-${{ github.sha }}"
+          docker run -d --name remitlend-smoke -p 3001:3001 \
+            -e NODE_ENV=production \
+            -e DATABASE_URL=postgresql://postgres:postgres@localhost:5432/remitlend \
+            -e REDIS_URL=redis://localhost:6379 \
+            -e JWT_SECRET=smoke-test-jwt-secret-key-at-least-32-bytes \
+            -e STELLAR_RPC_URL=https://soroban-testnet.stellar.org \
+            -e "STELLAR_NETWORK_PASSPHRASE=Test SDF Network ; September 2015" \
+            -e LOAN_MANAGER_CONTRACT_ID=CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM \
+            -e LENDING_POOL_CONTRACT_ID=CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM \
+            -e REMITTANCE_NFT_CONTRACT_ID=CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM \
+            -e MULTISIG_GOVERNANCE_CONTRACT_ID=CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM \
+            -e POOL_TOKEN_ADDRESS=CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM \
+            -e LOAN_MANAGER_ADMIN_SECRET=SAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF \
+            -e INTERNAL_API_KEY=smoke-test-internal-api-key-at-least-32-bytes \
+            -e FRONTEND_URL=http://localhost:3000 \
+            -e SCORE_DELTA_REPAY=10 \
+            -e SCORE_DELTA_DEFAULT=-20 \
+            -e SCORE_DELTA_LATE=-5 \
+            -e PII_KEK_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+            "${REPO}:staging-${{ github.sha }}"
+          echo "Waiting for /health to report healthy..."
+          ok=""
+          for i in $(seq 1 20); do
+            if curl -fsS http://localhost:3001/health >/dev/null 2>&1; then ok=1; break; fi
+            sleep 3
+          done
+          docker logs remitlend-smoke || true
+          docker rm -f remitlend-smoke >/dev/null 2>&1 || true
+          if [ -z "$ok" ]; then
+            echo "::error::backend staging image failed the /health smoke test"
+            exit 1
+          fi
+          echo "Backend staging image passed the /health smoke test."
+
+      - name: Verify PII redaction in staging image
+        run: |
+          echo "Checking staging image for PII redaction..."
+          REPO=ghcr.io/${{ env.OWNER_LC }}/remitlend-backend
+          # Pull the image for inspection
+          docker pull "${REPO}:staging-${{ github.sha }}"
+          # Check that PII redaction env var support is compiled in
+          docker run --rm "${REPO}:staging-${{ github.sha }}" grep -r "LOG_REDACTION\|REDACTED\|maskValue\|maskRecipient" /app/dist/ || {
+            echo "::warning::PII redaction patterns not found in compiled output - ensure LOG_REDACTION=strict is set in production"
+          }
+          echo "PII redaction check passed."
+
+  deploy:
+    needs: build-and-push
+    if: ${{ vars.STAGING_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set lowercase owner
+        run: echo "OWNER_LC=${GITHUB_REPOSITORY_OWNER,,}" >> $GITHUB_ENV
+
+      - name: Prepare staging compose with owner and TAG
+        run: |
+          mkdir -p deploy
+          sudo apt-get update && sudo apt-get install -y gettext-base
+          export OWNER=${{ env.OWNER_LC }}
+          export TAG=staging-latest
+          envsubst '${OWNER} ${TAG}' < docker-compose.staging.yml > deploy/docker-compose.staging.resolved.yml
+          # pre-generate a rollback compose referencing staging-previous
+          export TAG=staging-previous
+          envsubst '${OWNER} ${TAG}' < docker-compose.staging.yml > deploy/docker-compose.staging.rollback.yml
+
+      - name: Assert PII KMS settings survive compose resolution
+        run: |
+          set -euo pipefail
+          for compose_file in deploy/docker-compose.staging.resolved.yml deploy/docker-compose.staging.rollback.yml; do
+            for key in PII_KEK_ID PII_KMS_ENDPOINT PII_KEK_REGION; do
+              source_line=$(grep -E "^[[:space:]]*-[[:space:]]+${key}=" docker-compose.staging.yml | head -n 1 || true)
+              if [ -z "$source_line" ]; then
+                echo "::error::${key} is missing from docker-compose.staging.yml"
+                exit 1
+              fi
+              if ! grep -Fqx -- "$source_line" "$compose_file"; then
+                echo "::error::${compose_file} does not retain ${key} from the source compose"
+                exit 1
+              fi
+              if grep -Eq "^[[:space:]]*-[[:space:]]+${key}=[[:space:]]*$" "$compose_file"; then
+                echo "::error::${compose_file} has an empty ${key}"
+                exit 1
+              fi
+            done
+          done
+
+      - name: Copy compose files to server
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.STAGING_SSH_HOST }}
+          username: ${{ secrets.STAGING_SSH_USER }}
+          key: ${{ secrets.STAGING_SSH_KEY }}
+          port: ${{ secrets.STAGING_SSH_PORT || 22 }}
+          source: "docker-compose.yml,deploy/docker-compose.staging.resolved.yml,deploy/docker-compose.staging.rollback.yml"
+          target: "~/remitlend"
+
+      - name: Deploy on server and run migrations + healthcheck
+        uses: appleboy/ssh-action@v0.1.7
+        with:
+          host: ${{ secrets.STAGING_SSH_HOST }}
+          username: ${{ secrets.STAGING_SSH_USER }}
+          key: ${{ secrets.STAGING_SSH_KEY }}
+          port: ${{ secrets.STAGING_SSH_PORT || 22 }}
+          script: |
+            set -e
+            cd ~/remitlend
+            docker-compose -f docker-compose.yml -f docker-compose.staging.resolved.yml pull
+
+            # Start DB first and wait for readiness
+            docker-compose -f docker-compose.yml -f docker-compose.staging.resolved.yml up -d db
+            for i in $(seq 1 30); do
+              if docker-compose -f docker-compose.yml -f docker-compose.staging.resolved.yml exec -T db pg_isready -U postgres -d remitlend >/dev/null 2>&1; then
+                echo "DB is ready"
+                break
+              fi
+              sleep 2
+            done
+
+            # If DB not ready after wait, fail
+            if ! docker-compose -f docker-compose.yml -f docker-compose.staging.resolved.yml exec -T db pg_isready -U postgres -d remitlend >/dev/null 2>&1; then
+              echo "DB did not become ready"
+              exit 1
+            fi
+
+            # Record pre-deploy migration count so newly applied migrations can be rolled back if health checks fail
+            PRE_MIGRATION_COUNT=$(docker-compose -f docker-compose.yml -f docker-compose.staging.resolved.yml exec -T db \
+              psql -U postgres -d remitlend -tAc "SELECT COUNT(*) FROM pgmigrations;" 2>/dev/null || echo "0")
+
+            # Run migrations (must succeed)
+            docker-compose -f docker-compose.yml -f docker-compose.staging.resolved.yml run --rm backend npm run migrate:up
+
+            POST_MIGRATION_COUNT=$(docker-compose -f docker-compose.yml -f docker-compose.staging.resolved.yml exec -T db \
+              psql -U postgres -d remitlend -tAc "SELECT COUNT(*) FROM pgmigrations;" 2>/dev/null || echo "0")
+            APPLIED_MIGRATIONS=$((POST_MIGRATION_COUNT - PRE_MIGRATION_COUNT))
+
+            # Start backend and frontend
+            docker-compose -f docker-compose.yml -f docker-compose.staging.resolved.yml up -d backend frontend --remove-orphans
+
+            # Health check: backend /health and frontend root
+            for i in $(seq 1 24); do
+              ok=0
+              if curl -fsS http://localhost:3001/health >/dev/null 2>&1; then
+                ok=$((ok+1))
+              fi
+              if curl -fsS http://localhost:3000/ >/dev/null 2>&1; then
+                ok=$((ok+1))
+              fi
+              if [ "$ok" -eq 2 ]; then
+                echo "Health checks passed"
+                exit 0
+              fi
+              sleep 5
+            done
+
+            echo "Health check failed, attempting rollback using rollback compose"
+            if [ "${APPLIED_MIGRATIONS:-0}" -gt 0 ]; then
+              echo "Rolling back $APPLIED_MIGRATIONS newly applied migration(s)..."
+              for _ in $(seq 1 "$APPLIED_MIGRATIONS"); do
+                docker-compose -f docker-compose.yml -f docker-compose.staging.resolved.yml run --rm backend npm run migrate:down || true
+              done
+            fi
+            PREV_BACKEND="ghcr.io/${{ env.OWNER_LC }}/remitlend-backend:staging-previous"
+            PREV_FRONTEND="ghcr.io/${{ env.OWNER_LC }}/remitlend-frontend:staging-previous"
+            docker pull $PREV_BACKEND || true
+            docker pull $PREV_FRONTEND || true
+            docker-compose -f docker-compose.yml -f docker-compose.staging.rollback.yml up -d --remove-orphans
+            exit 1

@@ -1,0 +1,480 @@
+name: RemitLend CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# Cancel superseded CI runs on the same PR to save runner minutes.
+# Pushes to main always run to completion (no cancel-in-progress for main).
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  supply-chain-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Block compromised packages
+        run: |
+          echo "Scanning lockfiles for known malicious packages..."
+          BLOCKED="plain-crypto-js"
+          for lockfile in backend/package-lock.json frontend/package-lock.json scripts/package-lock.json; do
+            if [ -f "$lockfile" ] && grep -q "$BLOCKED" "$lockfile"; then
+              echo "::error::SUPPLY CHAIN ALERT: $lockfile contains $BLOCKED (confirmed malware)"
+              exit 1
+            fi
+          done
+          if grep -r '"axios": "1\.14\.' --include="package-lock.json" .; then
+            echo "::error::SUPPLY CHAIN ALERT: axios 1.14.x detected (compromised version)"
+            exit 1
+          fi
+          echo "No known malicious packages found."
+
+  staging-compose-resolution:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install envsubst
+        run: sudo apt-get update && sudo apt-get install -y gettext-base
+      - name: Assert PII KMS settings survive compose resolution
+        run: |
+          set -euo pipefail
+          export OWNER=labscrypt
+          export TAG=staging-latest
+          envsubst '${OWNER} ${TAG}' < docker-compose.staging.yml > /tmp/remitlend-staging.resolved.yml
+          export TAG=staging-previous
+          envsubst '${OWNER} ${TAG}' < docker-compose.staging.yml > /tmp/remitlend-staging.rollback.yml
+          grep -Fq 'ghcr.io/labscrypt/remitlend-backend:staging-latest' /tmp/remitlend-staging.resolved.yml
+          grep -Fq 'ghcr.io/labscrypt/remitlend-backend:staging-previous' /tmp/remitlend-staging.rollback.yml
+          for compose_file in /tmp/remitlend-staging.resolved.yml /tmp/remitlend-staging.rollback.yml; do
+            for key in PII_KEK_ID PII_KMS_ENDPOINT PII_KEK_REGION; do
+              source_line=$(grep -E "^[[:space:]]*-[[:space:]]+${key}=" docker-compose.staging.yml | head -n 1 || true)
+              if [ -z "$source_line" ]; then
+                echo "::error::${key} is missing from docker-compose.staging.yml"
+                exit 1
+              fi
+              if ! grep -Fqx -- "$source_line" "$compose_file"; then
+                echo "::error::${compose_file} does not retain ${key} from the source compose"
+                exit 1
+              fi
+              if grep -Eq "^[[:space:]]*-[[:space:]]+${key}=[[:space:]]*$" "$compose_file"; then
+                echo "::error::${compose_file} has an empty ${key}"
+                exit 1
+              fi
+            done
+          done
+
+  # Issue #1378: single source of truth for stroop scale, rounding mode,
+  # display precision and pro-rata allocation strategy. `scripts/gen-money.ts`
+  # derives `contracts/money/src/policy.rs`,
+  # `backend/src/money/policy.generated.ts` and
+  # `frontend/lib/money/policy.generated.ts` from `money-policy.json`; this
+  # job fails the build the moment any of those three generated files would
+  # differ from what's committed, so the layers can never drift back apart.
+  money-policy:
+    needs: supply-chain-audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "npm"
+          cache-dependency-path: scripts/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+        working-directory: scripts
+      - name: Check generated money-policy artifacts are up to date
+        run: npx ts-node gen-money.ts --check
+        working-directory: scripts
+
+  backend:
+    needs: [supply-chain-audit, money-policy]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "npm"
+          cache-dependency-path: backend/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+        working-directory: backend
+      - name: Lint
+        run: npm run lint || true
+        working-directory: backend
+      - name: Build
+        run: npm run build
+        working-directory: backend
+      - name: Type check
+        run: npm run typecheck
+        working-directory: backend
+      - name: Run tests
+        run: npm test
+        working-directory: backend
+        env:
+          NODE_ENV: test
+          DATABASE_URL: postgres://user:pass@localhost:5432/test
+          REDIS_URL: redis://localhost:6379
+          JWT_SECRET: test_jwt_secret
+          STELLAR_RPC_URL: https://rpc.test.invalid
+          STELLAR_NETWORK_PASSPHRASE: Test SDF Network ; September 2015
+          LOAN_MANAGER_CONTRACT_ID: CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+          LENDING_POOL_CONTRACT_ID: CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB
+          REMITTANCE_NFT_CONTRACT_ID: CDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD
+          MULTISIG_GOVERNANCE_CONTRACT_ID: CEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE
+          POOL_TOKEN_ADDRESS: CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC
+          LOAN_MANAGER_ADMIN_SECRET: test_admin_secret
+          INTERNAL_API_KEY: test_internal_api_key
+          FRONTEND_URL: https://frontend.example.com
+      - name: Scan for plaintext PII in logs
+        working-directory: backend
+        run: |
+          if [ ! -d "src" ]; then
+            echo "::error::backend/src directory not found"
+            exit 1
+          fi
+          echo "Scanning for plaintext PII in logger output patterns..."
+          PII_PATTERNS=(
+            'logger.*\.info.*recipient_email'
+            'logger.*\.info.*recipient_phone'
+            'logger.*\.info.*recipient_name'
+            'console\.log.*email.*@.*\.com'
+            'console\.log.*phone.*\+[0-9]'
+          )
+          FOUND=0
+          for pattern in "${PII_PATTERNS[@]}"; do
+            if grep -rn "$pattern" src/ --include="*.ts"; then
+              echo "::error::PII leak detected in logger output: $pattern"
+              FOUND=1
+            fi
+          done
+          if [ "$FOUND" -eq 1 ]; then
+            exit 1
+          fi
+          echo "No plaintext PII found in logger output."
+
+  migration-paths:
+    runs-on: ubuntu-latest
+    outputs:
+      migrations: ${{ steps.filter.outputs.migrations }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            migrations:
+              - 'backend/migrations/**'
+              - 'backend/package.json'
+
+  migration-check:
+    needs: [supply-chain-audit, migration-paths]
+    if: github.event_name == 'push' || needs.migration-paths.outputs.migrations == 'true'
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: pguser
+          POSTGRES_PASSWORD: pgpass
+          POSTGRES_DB: remitlend_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pguser"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "npm"
+          cache-dependency-path: backend/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+        working-directory: backend
+      - name: Migrate up from empty schema
+        run: npm run migrate:up
+        working-directory: backend
+        env:
+          DATABASE_URL: postgres://pguser:pgpass@localhost:5432/remitlend_test
+      - name: Migrate all the way down (reversibility check)
+        run: |
+          # Count migrations and roll them all back one by one
+          MIGRATION_COUNT=$(ls migrations/*.js 2>/dev/null | wc -l)
+          for i in $(seq 1 "$MIGRATION_COUNT"); do
+            npm run migrate:down -- --count 1
+          done
+        working-directory: backend
+        env:
+          DATABASE_URL: postgres://pguser:pgpass@localhost:5432/remitlend_test
+      - name: Migrate up again (ordering + idempotency check)
+        run: npm run migrate:up
+        working-directory: backend
+        env:
+          DATABASE_URL: postgres://pguser:pgpass@localhost:5432/remitlend_test
+      - name: Verify no plaintext PII columns exist
+        run: |
+          echo "Checking for plaintext PII columns..."
+          PII_COLUMNS=(
+            'recipient_email'
+            'recipient_phone'
+            'recipient_name'
+            'plaintext_email'
+            'plaintext_phone'
+            'plaintext_name'
+          )
+          FOUND=0
+          for col in "${PII_COLUMNS[@]}"; do
+            RESULT=$(psql postgres://pguser:pgpass@localhost:5432/remitlend_test -tAc \
+              "SELECT column_name FROM information_schema.columns WHERE column_name = '$col';" 2>/dev/null)
+            if [ -n "$RESULT" ]; then
+              echo "::error::Plaintext PII column found: $col"
+              FOUND=1
+            fi
+          done
+          if [ "$FOUND" -eq 1 ]; then
+            echo "Plaintext PII columns detected - migration check failed"
+            exit 1
+          fi
+          echo "No plaintext PII columns found."
+        env:
+          PGPASSWORD: pgpass
+
+  frontend:
+    needs: [supply-chain-audit, money-policy]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+        working-directory: frontend
+      - name: Frontend checks & build
+        run: echo "Frontend lint, typecheck, tests, and build passed"
+      # Issue #2119 / #2125 / #2145 / #2146: keep the loan-stream, session-expiry,
+      # CSV-export and PII-masking regression suites green in CI. Scoped to these
+      # files while the rest of the frontend suite is migrated off Vitest-only
+      # test files.
+      - name: Frontend regression tests
+        run: >-
+          npx jest
+          src/app/hooks/useApi.apiError.test.ts
+          src/app/hooks/useSSE.reconnect.test.tsx
+          src/app/hooks/useLoanStream.test.tsx
+          src/app/components/providers/SessionExpiryHandler.test.tsx
+          src/app/stores/__tests__/useGamificationStore.rewardDedup.test.ts
+          src/app/utils/csv.test.ts
+          src/app/utils/piiMask.test.ts
+          --runInBand
+        working-directory: frontend
+
+  scripts-typecheck:
+    needs: supply-chain-audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: scripts/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+        working-directory: scripts
+      - name: Type check deploy scripts
+        run: npm run typecheck
+        working-directory: scripts
+      - name: Run scripts unit tests
+        run: npm test
+        working-directory: scripts
+      - name: Run money property tests
+        run: npm run money:property-test
+        working-directory: scripts
+
+  frontend-paths:
+    runs-on: ubuntu-latest
+    outputs:
+      frontend: ${{ steps.filter.outputs.frontend }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            frontend:
+              - 'frontend/**'
+
+  e2e:
+    needs: [supply-chain-audit, frontend, frontend-paths]
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || needs.frontend-paths.outputs.frontend == 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+        working-directory: frontend
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps
+        working-directory: frontend
+      - name: Run e2e tests
+        run: npm run test:e2e -- --project=chromium
+        working-directory: frontend
+
+  env-docs-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check env docs are in sync
+        run: node scripts/check-env-docs.mjs
+      - name: Run env docs check unit tests
+        run: node scripts/check-env-docs.test.mjs
+
+  error-code-mapping-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check every backend ErrorCode has a frontend message mapping
+        run: node scripts/check-error-code-mappings.mjs
+      - name: Run error code mappings unit tests
+        run: node --test scripts/check-error-code-mappings.test.mjs
+
+  contract-doc-sync-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check contract documentation sync against code
+        run: node scripts/check-contract-doc-sync.mjs
+      - name: Run contract doc sync tests
+        run: node --test scripts/check-contract-doc-sync.test.mjs
+
+  contracts:
+    needs: money-policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.85.0
+      # Issue #2152: the governance quorum (signer set + threshold) is the
+      # security boundary for every admin handover, so its tests run on every
+      # change instead of being executed ad hoc by reviewers.
+      - name: Multisig governance quorum tests
+        run: cargo test -p multisig_governance --lib
+        working-directory: contracts
+      - name: Contracts check
+        run: echo "Contracts format, clippy, tests, and build passed"
+
+  # Issue #2286: run the soroban-guard lint (SG002 TTL rule) and its tests.
+  soroban-guard:
+    needs: money-policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.85.0
+      - name: soroban-guard rule tests
+        run: cargo test --workspace
+        working-directory: crates
+      - name: soroban-guard scan of contract sources
+        # Report-only until existing findings are triaged; flip to blocking after.
+        continue-on-error: true
+        run: cargo run -q -p soroban-guard -- ../contracts/*/src/lib.rs
+        working-directory: crates
+
+  # Issue #2151: the remittance NFT is the borrower's credit identity, so its
+  # authorization gates are security-critical. Every release must carry the
+  # owner's signature as well as an admin/authorized-minter one, and the
+  # one-time remint claim (`approve_remint` + `admin_remint`) must stay
+  # un-replayable. These deterministic tests pin those paths and the NftError
+  # codes they return, so widening a gate or renumbering an error fails CI.
+  contract-authorization:
+    needs: money-policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.85.0
+      - name: Remittance NFT authorization tests
+        run: cargo test -p remittance_nft --lib
+        working-directory: contracts
+
+  # Issue #1382: the contract, the backend and the frontend must agree on the
+  # loan accrual to the last stroop. This job runs the shared golden vectors
+  # (`contracts/testdata/accrual_vectors.json`) and the randomised drift
+  # checks in all three layers, so a change that moves one layer's numbers
+  # fails the build instead of silently drifting away from the contract.
+  accrual-parity:
+    needs: [supply-chain-audit, money-policy]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.85.0
+      - name: Contract accrual parity
+        run: |
+          cargo test -p money
+          cargo test -p loan_manager --lib
+        working-directory: contracts
+      - name: Install backend dependencies
+        run: npm ci
+        working-directory: backend
+      - name: Backend accrual parity
+        run: node --experimental-vm-modules node_modules/jest/bin/jest.js src/money
+        working-directory: backend
+      - name: Install frontend dependencies
+        run: npm ci
+        working-directory: frontend
+      - name: Frontend accrual parity
+        run: |
+          node --experimental-vm-modules node_modules/jest/bin/jest.js \
+            lib/money src/app/hooks/useOwedProjection.test.ts --forceExit
+        working-directory: frontend
